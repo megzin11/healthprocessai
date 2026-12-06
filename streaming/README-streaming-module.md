@@ -22,3 +22,8 @@ Containerized, CPU-only streaming adapter and privacy airlock for `ki-smile/heal
         │  GET /window/latest (aggregated JSON only)
         ▼
 [Downstream Dashboards / Local or External LLMs]
+
+**Run the Sprint 1 empirical trade-off benchmarks** (results documented in `streaming/TRADE_OFF_ANALYSIS.md`):
+   ```bash
+   docker compose exec airlock-api python -m streaming.benchmark_tradeoffs
+   ```
