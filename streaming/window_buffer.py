@@ -97,12 +97,16 @@ class WindowBuffer:
         # Tumbling bucket state
         self._tumbling_start: Optional[datetime] = None
         self._last_completed_frame: Optional[WindowFrame] = None
+        self._late_events_dropped: int = 0
 
     @property
     def active_event_count(self) -> int:
         with self._lock:
             return len(self._records)
-
+    @property
+    def late_events_dropped(self) -> int:
+        with self._lock:
+            return self._late_events_dropped
     @property
     def evaluation_due(self) -> bool:
         """True when a slide interval or event-count threshold has been reached."""
@@ -153,6 +157,8 @@ class WindowBuffer:
 
     def _ingest_sliding(self, rec: _BufferedRecord, basis_dt: datetime) -> None:
         self._records.append(rec)
+        if len(self._records) > self.config.max_buffer_events:
+            self._records = self._records[-self.config.max_buffer_events :]
         self._events_since_eval += 1
 
         if self._anchor_ts is None or basis_dt > self._anchor_ts:
@@ -174,6 +180,11 @@ class WindowBuffer:
         if self._tumbling_start is None:
             self._tumbling_start = _align_bucket_start(basis_dt, self.config.window_size)
 
+        # Drop late arrivals belonging to an already-closed tumbling bucket
+        if basis_dt < self._tumbling_start:
+            self._late_events_dropped += 1
+            return None
+
         # Time-based rollover when incoming timestamp crosses [tumbling_start, tumbling_start + window_size)
         window_end = self._tumbling_start + self.config.window_size
         if basis_dt >= window_end and self._records:
@@ -186,6 +197,8 @@ class WindowBuffer:
             window_end = self._tumbling_start + self.config.window_size
 
         self._records.append(rec)
+        if len(self._records) > self.config.max_buffer_events:
+            self._records = self._records[-self.config.max_buffer_events :]
         self._anchor_ts = basis_dt if self._anchor_ts is None else max(self._anchor_ts, basis_dt)
         self._events_since_eval += 1
 
@@ -204,7 +217,6 @@ class WindowBuffer:
             self._events_since_eval = 0
 
         return flushed
-
     def snapshot(self, include_pending: bool = False) -> WindowFrame:
         """Return a deterministic, chronologically sorted WindowFrame for ProcessMiner."""
         with self._lock:

@@ -225,3 +225,88 @@ def test_replayer_projects_public_sepsis_csv_strictly_and_populates_window(
     assert "19850101-1234" not in serialized
     for ev in events[:10]:
         assert ev["case"] not in serialized
+def test_http_airlock_strips_malformed_timestamp_and_sensitive_extra_keys(
+    client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("WARNING")
+
+    bad_ts_resp = client.post(
+        "/events",
+        json={
+            "case": "P0001",
+            "activity": "Admission",
+            "timestamp": "SENSITIVE_TS_19850101",
+        },
+    )
+    assert bad_ts_resp.status_code == 422
+    assert "SENSITIVE_TS_19850101" not in bad_ts_resp.text
+    assert "SENSITIVE_TS_19850101" not in caplog.text
+
+    bad_key_resp = client.post(
+        "/events",
+        json={
+            "case": "P0001",
+            "activity": "Admission",
+            "timestamp": "2024-01-01 00:00:00",
+            "secret_personnummer_19850101": "19850101-1234",
+        },
+    )
+    assert bad_key_resp.status_code == 422
+    assert "secret_personnummer_19850101" not in bad_key_resp.text
+    assert "secret_personnummer_19850101" not in caplog.text
+
+
+def test_mqtt_airlock_classifies_schema_violations_and_handles_invalid_utf8(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("WARNING")
+    app = create_app(mqtt_enabled=False)
+    ingress = app.state.ingress
+
+    assert ingress.ingest_raw_json(b"\xff\xfe\xfd", source="mqtt") is None
+    assert "malformed payload (UnicodeDecodeError)" in caplog.text
+
+    caplog.clear()
+    phi_msg = json.dumps(
+        {
+            "case": "P0001",
+            "activity": "Admission",
+            "timestamp": "2024-01-01 00:27:43.287776",
+            "secret_phi_key_999": "Anna Svensson",
+        }
+    ).encode("utf-8")
+    assert ingress.ingest_raw_json(phi_msg, source="mqtt") is None
+    assert "schema violation" in caplog.text
+    assert "secret_phi_key_999" not in caplog.text
+
+    valid_msg = json.dumps(
+        {
+            "case": "P0001",
+            "activity": "Admission",
+            "timestamp": "2024-01-01 00:27:43.287776",
+        }
+    ).encode("utf-8")
+    assert ingress.ingest_raw_json(valid_msg, source="mqtt") is not None
+    assert ingress.events_accepted == 1
+    assert ingress.events_rejected == 2
+
+
+def test_min_edge_count_server_floor_cannot_be_downgraded() -> None:
+    app = create_app(mqtt_enabled=False, default_min_edge_count=2)
+    with TestClient(app) as floor_client:
+        events = [
+            {"case": "P0001", "activity": "A", "timestamp": "2024-01-01 00:00:00"},
+            {"case": "P0001", "activity": "B", "timestamp": "2024-01-01 01:00:00"},
+            {"case": "P0001", "activity": "C", "timestamp": "2024-01-01 02:00:00"},
+            {"case": "P0002", "activity": "A", "timestamp": "2024-01-01 00:30:00"},
+            {"case": "P0002", "activity": "B", "timestamp": "2024-01-01 01:30:00"},
+        ]
+        for ev in events:
+            assert floor_client.post("/events", json=ev).status_code == 202
+
+        resp = floor_client.get("/window/latest", params={"min_edge_count": 1})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["min_edge_count"] == 2
+        assert body["suppressed_edges"] == 1
+        assert body["dfg_frequency"] == {"A -> B": 2}

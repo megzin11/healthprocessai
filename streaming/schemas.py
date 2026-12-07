@@ -1,5 +1,6 @@
 #Strict Pydantic v2 schemas for the HealthProcessAI Local Airlock.
 
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -7,6 +8,31 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
+ALLOWED_ERROR_LOC_SEGMENTS = frozenset(
+    {
+        "body",
+        "query",
+        "path",
+        "header",
+        "case",
+        "activity",
+        "timestamp",
+        "min_edge_count",
+        "include_pending",
+    }
+)
+
+
+def sanitize_error_loc(loc: tuple[Any, ...] | list[Any]) -> list[str | int]:
+    """Allowlist validation error paths so caller-supplied extra keys cannot leak."""
+    sanitized: list[str | int] = []
+    for part in loc:
+        if isinstance(part, int):
+            sanitized.append(part)
+        else:
+            text = str(part)
+            sanitized.append(text if text in ALLOWED_ERROR_LOC_SEGMENTS else "extra_field")
+    return sanitized
 
 class EventPayload(BaseModel):
     #Pseudonymized single clinical event permitted across the airlock boundary.
@@ -34,8 +60,7 @@ class EventPayload(BaseModel):
             # Supports both '2024-01-01 00:27:43.287776', '2070-12-21 04:43:20', and trailing 'Z'
             return datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
         except ValueError as exc:
-            raise ValueError(f"malformed timestamp: {value!r}") from exc
-
+            raise ValueError("malformed timestamp") from exc
 
 class HealthResponse(BaseModel):
     #Container health and airlock telemetry.

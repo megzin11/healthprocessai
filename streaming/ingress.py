@@ -1,7 +1,7 @@
 """Unified HTTP/MQTT ingestion gate backed by WindowBuffer."""
 
 from __future__ import annotations
-
+from streaming.schemas import EventPayload, sanitize_error_loc
 import asyncio
 import json
 import logging
@@ -62,15 +62,15 @@ class AirlockIngress:
             if not isinstance(parsed, dict):
                 raise ValueError("payload must be a JSON object")
             event = EventPayload.model_validate(parsed)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-            self.record_rejection(source, f"malformed JSON ({type(exc).__name__})")
-            return None
         except ValidationError as exc:
             error_summary = "; ".join(
-                f"{'.'.join(str(p) for p in err['loc'])}:{err['type']}"
+                f"{'.'.join(str(p) for p in sanitize_error_loc(err['loc']))}:{err['type']}"
                 for err in exc.errors()
             )
             self.record_rejection(source, f"schema violation [{error_summary}]")
+            return None
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            self.record_rejection(source, f"malformed payload ({type(exc).__name__})")
             return None
 
         self.accept_event(event)

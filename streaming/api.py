@@ -20,6 +20,7 @@ from streaming.schemas import (
     HealthResponse,
     IngestResponse,
     WindowSnapshotResponse,
+    sanitize_error_loc,
 )
 from streaming.window_buffer import WindowConfig
 
@@ -68,6 +69,12 @@ def create_app(
         if default_min_edge_count is not None
         else int(os.getenv("MIN_EDGE_COUNT", "1"))
     )
+    min_edge_floor = max(
+        1,
+        default_min_edge_count
+        if default_min_edge_count is not None
+        else int(os.getenv("MIN_EDGE_COUNT", "1")),
+    )
 
     cfg = window_config or _window_config_from_env()
     ingress = AirlockIngress(window_config=cfg)
@@ -103,15 +110,27 @@ def create_app(
     async def validation_exception_handler(
         request: Request, exc: RequestValidationError
     ):
-        summary = "; ".join(
-            f"{'.'.join(str(p) for p in err['loc'])}:{err['type']}"
-            for err in exc.errors()
-        )
-        ingress.record_rejection("http", f"schema violation [{summary}]")
-        sanitized_errors = [
-            {"loc": err["loc"], "msg": err["msg"], "type": err["type"]}
-            for err in exc.errors()
-        ]
+        sanitized_errors = []
+        summary_parts = []
+        for err in exc.errors():
+            safe_loc = sanitize_error_loc(err["loc"])
+            err_type = str(err["type"])
+            summary_parts.append(
+                f"{'.'.join(str(p) for p in safe_loc)}:{err_type}"
+            )
+            sanitized_errors.append(
+                {
+                    "loc": safe_loc,
+                    "type": err_type,
+                    "msg": (
+                        "Extra inputs are not permitted"
+                        if err_type == "extra_forbidden"
+                        else "Invalid input"
+                    ),
+                }
+            )
+        if request.url.path == "/events":
+            ingress.record_rejection("http", f"schema violation [{'; '.join(summary_parts)}]")
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             content={"detail": sanitized_errors},
@@ -138,18 +157,19 @@ def create_app(
     @app.get("/window/latest", response_model=WindowSnapshotResponse)
     async def get_latest_window(
         min_edge_count: int = Query(
-            default=min_edge_default,
+            default=min_edge_floor,
             ge=1,
-            description="Minimum transition frequency (k-threshold) to include in egress",
+            description="Minimum transition frequency (k-threshold); cannot be below server floor",
         ),
         include_pending: bool = Query(
             default=False,
             description="In tumbling mode, inspect active unflushed bucket if True",
         ),
     ) -> WindowSnapshotResponse:
+        effective_k = max(min_edge_count, min_edge_floor)
         frame = ingress.buffer.snapshot(include_pending=include_pending)
         return await asyncio.to_thread(
-            adapter.evaluate_window, frame, min_edge_count
+            adapter.evaluate_window, frame, effective_k
         )
 
     return app

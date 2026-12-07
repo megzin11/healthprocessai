@@ -119,4 +119,24 @@ def test_ingestion_time_basis_retains_historical_events_by_arrival_clock() -> No
 
     frame = buf.snapshot()
     assert frame.event_count == 2
-    assert frame.case_count == 2    
+    assert frame.case_count == 2   
+     
+def test_tumbling_window_drops_late_event_for_closed_bucket() -> None:
+    buf = WindowBuffer(
+        WindowConfig(
+            mode="tumbling",
+            time_basis="event_time",
+            window_size=timedelta(hours=1),
+        )
+    )
+    assert buf.add_event(_evt("P1", "A", "2024-01-01 00:10:00")) is None
+    rolled = buf.add_event(_evt("P2", "A", "2024-01-01 01:05:00"))
+    assert rolled is not None
+
+    # Late event from closed [00:00, 01:00) bucket must not enter [01:00, 02:00)
+    assert buf.add_event(_evt("P1", "B", "2024-01-01 00:50:00")) is None
+    assert buf.late_events_dropped == 1
+    assert buf.active_event_count == 1
+
+    pending = buf.snapshot(include_pending=True)
+    assert pending.df["case"].tolist() == ["P2"]
